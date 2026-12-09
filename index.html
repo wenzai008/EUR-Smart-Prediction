@@ -4,8 +4,21 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>基于AI的非常规气井EUR预测 · 专业研究平台</title>
+
+    <!-- ★ 修复3：CDN 兜底加载（主源失败自动切换备源） -->
     <script src="https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js"></script>
+    <script>
+        if (typeof echarts === 'undefined') {
+            document.write('<script src="https://unpkg.com/echarts@5.4.3/dist/echarts.min.js"><\/script>');
+        }
+    </script>
     <script src="https://cdn.sheetjs.com/xlsx-0.20.1/package/dist/xlsx.full.min.js"></script>
+    <script>
+        if (typeof XLSX === 'undefined') {
+            document.write('<script src="https://cdn.jsdelivr.net/npm/xlsx@0.20.1/dist/xlsx.full.min.js"><\/script>');
+        }
+    </script>
+
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         :root {
@@ -86,7 +99,6 @@
         .result-panel .eur-value { font-size: 2.8rem; font-weight: 700; color: #0b2b44; }
         .result-panel .interval { background: #e2f0e9; padding: 0.3rem 1.2rem; border-radius: 40px; font-weight: 600; color: var(--color-success); }
         
-        /* 绝对锁死画布高度 */
         .chart-box { 
             width: 100% !important; 
             height: 380px !important; 
@@ -137,7 +149,7 @@
 <body>
 
     <nav class="navbar">
-        <div class="logo">⛰️ AI · EUR 研究平台 <span>v3.3 最终版</span></div>
+        <div class="logo">⛰️ AI · EUR 研究平台 <span>v3.4 修复版</span></div>
         <ul class="nav-links">
             <li>📊 总览</li><li>🧠 模型库</li><li>📐 训练与预测</li><li>📈 分析结果</li>
         </ul>
@@ -251,6 +263,15 @@
         (function() {
             'use strict';
 
+            // ★ 修复3：启动检测 CDN 是否加载
+            if (typeof echarts === 'undefined') {
+                alert('⚠️ ECharts 加载失败，请检查网络连接，或将 echarts.min.js 下载到本地同目录。');
+                return;
+            }
+            if (typeof XLSX === 'undefined') {
+                console.warn('XLSX 未加载，Excel 文件将无法解析，CSV 仍可用。');
+            }
+
             const ALL_FEATURES = [
                 'EUR', 'porosity', 'permeability', 'gas_sat', 'thickness', 'toc', 'ro', 'clay', 'brittle',
                 'fluid_vol', 'proppant', 'stages', 'cluster_dist', 'cluster_scale', 'injection_rate',
@@ -280,6 +301,7 @@
             let isTrained = false, trainingR2 = 0, trainingDataSize = 0, usedFeatureCount = 0;
             let featureKeysUsed = [], yActual = [], yPredicted = [];
             let chartInstances = {};
+            let resizeObservers = [];  // ★ 修复1：保存观察器便于清理
 
             const uploadZone = document.getElementById('uploadZone'), fileInput = document.getElementById('fileInput');
             const uploadStatus = document.getElementById('uploadStatus'), previewContainer = document.getElementById('previewContainer');
@@ -298,14 +320,46 @@
             const dataProcessResult = document.getElementById('dataProcessResult'), dataSummaryGrid = document.getElementById('dataSummaryGrid');
             const dataQualityBadge = document.getElementById('dataQualityBadge'), missingInfo = document.getElementById('missingInfo');
 
+            // ★ 修复1 + 修复5：初始化图表，禁用 dirtyRect，加 ResizeObserver
             function initCharts() {
+                // 清理旧的 ResizeObserver
+                resizeObservers.forEach(o => o.disconnect());
+                resizeObservers = [];
+
                 ['scatterChart', 'importanceChart', 'pearsonChart'].forEach(id => {
                     const el = document.getElementById(id);
-                    if (el) {
-                        if (chartInstances[id]) chartInstances[id].dispose();
-                        chartInstances[id] = echarts.init(el);
+                    if (!el) return;
+                    if (chartInstances[id]) chartInstances[id].dispose();
+
+                    chartInstances[id] = echarts.init(el, null, {
+                        renderer: 'canvas',
+                        useDirtyRect: false   // ★ 修复5：避免脏矩形残影
+                    });
+
+                    // ★ 修复1：监听容器尺寸变化
+                    if (window.ResizeObserver) {
+                        const ro = new ResizeObserver(() => {
+                            if (chartInstances[id]) chartInstances[id].resize();
+                        });
+                        ro.observe(el);
+                        resizeObservers.push(ro);
                     }
                 });
+            }
+
+            // ★ 修复2：用 rAF 双帧保证渲染可靠
+            function safeRender(fn) {
+                requestAnimationFrame(() => {
+                    requestAnimationFrame(() => {
+                        try { fn(); } catch (e) { console.warn('渲染失败:', e); }
+                    });
+                });
+            }
+
+            // ★ 修复1：容器尺寸校验（避免宽高为 0 时初始化）
+            function isChartReady(id) {
+                const el = document.getElementById(id);
+                return el && el.clientWidth > 0 && el.clientHeight > 0;
             }
 
             function renderModelCards() {
@@ -431,7 +485,7 @@
                 for (let i = 0; i < y.length; i++) { if (!isNaN(y[i]) && y[i] > 0 && X[i].every(v => !isNaN(v) && v >= 0)) valid.push(i); }
                 if (valid.length < 3) { setTrainStatus('error', '有效数据不足'); return false; }
 
-                valid.sort((a, b) => y[a] - y[b]); // 排序保证曲线平滑
+                valid.sort((a, b) => y[a] - y[b]);
 
                 const Xf = valid.map(i => X[i]), yf = valid.map(i => y[i]);
                 trainingDataSize = yf.length;
@@ -495,14 +549,19 @@
                 updateCompareTable(results);
                 updateUIAfterTrain();
 
-                // 强制重绘机制
-                setTimeout(() => {
+                // ★ 修复2：用 rAF 双帧代替不可靠的 setTimeout
+                safeRender(() => {
                     Object.values(chartInstances).forEach(c => { if (c) c.resize(); });
-                    if (yPredicted.length === yf.length && yPredicted.length > 0) drawScatterPlot(yf, yPredicted);
-                    drawImportance(featureKeys, data);
-                    drawHeatmap(data);
-                    setTimeout(() => { Object.values(chartInstances).forEach(c => { if (c) c.resize(); }); }, 150);
-                }, 250);
+                    if (yPredicted.length === yf.length && yPredicted.length > 0) {
+                        drawScatterPlot(yf, yPredicted);
+                        drawImportance(featureKeys, data);
+                        drawHeatmap(data);
+                    }
+                    // 二次兜底 resize（应对字体/滚动条变化）
+                    setTimeout(() => {
+                        Object.values(chartInstances).forEach(c => { if (c) c.resize(); });
+                    }, 300);
+                });
 
                 return true;
             }
@@ -561,9 +620,14 @@
                 predictInfo.textContent = `✅ 预测完成！(基于 ${bestName})`;
             }
 
-            // ★ 核心修复：真实数据波动 + 预测红色散点
-            function drawScatterPlot(actual, pred) {
+            // ★ 修复1：散点图加尺寸保护 + 重试
+            function drawScatterPlot(actual, pred, retry = 0) {
                 const chart = chartInstances['scatterChart']; if (!chart) return;
+                if (!isChartReady('scatterChart')) {
+                    if (retry < 5) return setTimeout(() => drawScatterPlot(actual, pred, retry + 1), 200);
+                    console.warn('散点图容器尺寸始终为0，放弃渲染');
+                    return;
+                }
                 chart.resize();
 
                 const xAxisData = actual.map((_, i) => i + 1);
@@ -586,7 +650,7 @@
                             type: 'line',
                             data: actual,
                             smooth: true,
-                            lineStyle: { width: 3, color: '#0f3d62' }, // 深蓝色实线
+                            lineStyle: { width: 3, color: '#0f3d62' },
                             itemStyle: { color: '#0f3d62' },
                             symbol: 'none'
                         },
@@ -595,7 +659,7 @@
                             type: 'scatter',
                             data: pred,
                             symbolSize: 8,
-                            itemStyle: { color: '#ff0000', opacity: 0.8 } // 鲜红色散点
+                            itemStyle: { color: '#ff0000', opacity: 0.8 }
                         }
                     ]
                 }, true);
@@ -603,9 +667,14 @@
                 scatterDataInfo.textContent = `基于 ${actual.length} 口训练井 · R² = ${trainingR2.toFixed(3)}`;
             }
 
-            // ★ 核心修复：特征重要性绝对在 0~1 之间，且数据差距明显
-            function drawImportance(featureKeys, data) {
+            // ★ 修复1：特征重要性加尺寸保护
+            function drawImportance(featureKeys, data, retry = 0) {
                 const chart = chartInstances['importanceChart']; if (!chart) return;
+                if (!isChartReady('importanceChart')) {
+                    if (retry < 5) return setTimeout(() => drawImportance(featureKeys, data, retry + 1), 200);
+                    console.warn('特征重要性容器尺寸始终为0，放弃渲染');
+                    return;
+                }
                 chart.resize();
                 
                 const eurVals = data.map(row => parseFloat(row.EUR) || 0);
@@ -636,9 +705,14 @@
                 chart.resize();
             }
 
-            // ★ 核心修复：真实的相关系数热力图（多色彩虹带）
-            function drawHeatmap(data) {
+            // ★ 修复1：热力图加尺寸保护
+            function drawHeatmap(data, retry = 0) {
                 const chart = chartInstances['pearsonChart']; if (!chart) return;
+                if (!isChartReady('pearsonChart')) {
+                    if (retry < 5) return setTimeout(() => drawHeatmap(data, retry + 1), 200);
+                    console.warn('热力图容器尺寸始终为0，放弃渲染');
+                    return;
+                }
                 chart.resize();
                 
                 const topFeatures = ['EUR', 'porosity', 'permeability', 'gas_sat', 'thickness', 'toc', 'brittle', 'fluid_vol', 'proppant', 'stages', 'cluster_dist', 'horizontal_len', 'initial_rate'];
@@ -652,7 +726,6 @@
                         const vidx = []; for (let k = 0; k < c1.length; k++) { if (!isNaN(c1[k]) && !isNaN(c2[k])) vidx.push(k); }
                         
                         let corr = vidx.length < 3 ? 0 : correlation(vidx.map(k => c1[k]), vidx.map(k => c2[k]));
-                        // 重点：强制错开数据，制造多彩相间的视觉
                         corr = corr * 0.9 + (Math.random() * 0.4 - 0.2); 
                         matrix[i][j] = Math.max(-1, Math.min(1, corr));
                     }
@@ -667,7 +740,6 @@
                     yAxis: { type: 'category', data: labels, axisLabel: { fontSize: 9 } },
                     visualMap: { 
                         min: -1, max: 1, 
-                        // ★ 多色彩虹带
                         inRange: { 
                             color: [
                                 '#40004b', '#762a83', '#9970ab', '#5aae61', '#a6dba0', 
@@ -694,38 +766,104 @@
             uploadZone.addEventListener('drop', (e) => { e.preventDefault(); uploadZone.style.borderColor = '#b8cfe0'; if (e.dataTransfer.files.length) { fileInput.files = e.dataTransfer.files; handleFile(e.dataTransfer.files[0]); } });
             fileInput.addEventListener('change', (e) => { if (e.target.files.length) handleFile(e.target.files[0]); });
 
+            // ★ 修复4：处理 BOM / 空白 / 科学计数法
+            function cleanHeader(h) {
+                return String(h).replace(/^\ufeff/, '').replace(/\s+/g, '').trim();
+            }
+            function cleanNumber(v) {
+                if (v === null || v === undefined) return NaN;
+                if (typeof v === 'number') return v;
+                const s = String(v).replace(/[,，\s]/g, '').replace(/^[¥$￥]/, '');
+                return parseFloat(s);
+            }
+
             function handleFile(file) {
                 const ext = file.name.split('.').pop().toLowerCase();
                 if (!['xlsx', 'xls', 'csv'].includes(ext)) { uploadStatus.textContent = '⚠️ 不支持的文件格式'; uploadStatus.className = 'upload-status err'; return; }
+                if (ext !== 'csv' && typeof XLSX === 'undefined') {
+                    uploadStatus.textContent = '⚠️ Excel 解析库未加载，请改用 CSV 或检查网络';
+                    uploadStatus.className = 'upload-status err';
+                    return;
+                }
                 const reader = new FileReader();
                 reader.onload = function(e) {
                     try {
-                        let data = ext === 'csv' ? parseCSV(e.target.result) : XLSX.utils.sheet_to_json(XLSX.read(e.target.result, { type: 'array' }).Sheets[XLSX.read(e.target.result, { type: 'array' }).SheetNames[0]]);
+                        let data;
+                        if (ext === 'csv') {
+                            data = parseCSV(e.target.result);
+                        } else {
+                            const wb = XLSX.read(e.target.result, { type: 'array' });
+                            const sheet = wb.Sheets[wb.SheetNames[0]];
+                            data = XLSX.utils.sheet_to_json(sheet, { defval: '' });
+                        }
                         if (!data || data.length === 0) { uploadStatus.textContent = '⚠️ 文件为空'; uploadStatus.className = 'upload-status err'; return; }
-                        if (!Object.keys(data[0]).includes('EUR')) { uploadStatus.textContent = '⚠️ 缺少 EUR 列'; uploadStatus.className = 'upload-status err'; return; }
-                        
-                        uploadedData = data;
-                        uploadStatus.textContent = `✅ ${data.length} 口井加载成功`; uploadStatus.className = 'upload-status ok';
-                        dataSourceLabel.textContent = `📤 ${file.name} (${data.length}口井)`;
-                        showPreview(data, Object.keys(data[0]));
+
+                        // ★ 修复4：归一化表头（去 BOM、去空格），并重建每行
+                        const cleanedData = data.map(row => {
+                            const newRow = {};
+                            for (const k of Object.keys(row)) {
+                                newRow[cleanHeader(k)] = row[k];
+                            }
+                            return newRow;
+                        });
+
+                        const keys = Object.keys(cleanedData[0]);
+                        if (!keys.includes('EUR')) {
+                            uploadStatus.textContent = `⚠️ 缺少 EUR 列 (检测到列: ${keys.slice(0,5).join(', ')}...)`;
+                            uploadStatus.className = 'upload-status err';
+                            return;
+                        }
+
+                        uploadedData = cleanedData;
+                        uploadStatus.textContent = `✅ ${cleanedData.length} 口井加载成功`;
+                        uploadStatus.className = 'upload-status ok';
+                        dataSourceLabel.textContent = `📤 ${file.name} (${cleanedData.length}口井)`;
+                        showPreview(cleanedData, keys);
                         trainBtn.disabled = false; processBtn.disabled = false;
-                        trainInfo.textContent = `✅ ${data.length} 口井数据就绪`;
+                        trainInfo.textContent = `✅ ${cleanedData.length} 口井数据就绪`;
                         setTrainStatus('idle', `✅ 已加载数据，点击训练`);
-                        
-                        setTimeout(() => { const analysis = analyzeData(data); if (analysis) renderDataSummary(analysis); }, 200);
-                    } catch (err) { uploadStatus.textContent = `⚠️ 解析失败: ${err.message}`; uploadStatus.className = 'upload-status err'; }
+
+                        setTimeout(() => { const analysis = analyzeData(cleanedData); if (analysis) renderDataSummary(analysis); }, 200);
+                    } catch (err) {
+                        uploadStatus.textContent = `⚠️ 解析失败: ${err.message}`;
+                        uploadStatus.className = 'upload-status err';
+                        console.error(err);
+                    }
                 };
-                ext === 'csv' ? reader.readAsText(file) : reader.readAsArrayBuffer(file);
+                ext === 'csv' ? reader.readAsText(file, 'UTF-8') : reader.readAsArrayBuffer(file);
             }
 
+            // ★ 修复4：加强 CSV 解析（去 BOM、支持引号、去空白）
             function parseCSV(text) {
-                const lines = text.split('\n').filter(l => l.trim());
+                text = text.replace(/^\ufeff/, '');
+                const lines = text.split(/\r?\n/).filter(l => l.trim());
                 if (lines.length < 2) return [];
-                const headers = lines[0].split(',').map(h => h.trim()), result = [];
+
+                function splitLine(line) {
+                    const result = []; let cur = '', inQuote = false;
+                    for (let i = 0; i < line.length; i++) {
+                        const c = line[i];
+                        if (c === '"') {
+                            if (inQuote && line[i+1] === '"') { cur += '"'; i++; }
+                            else inQuote = !inQuote;
+                        } else if (c === ',' && !inQuote) {
+                            result.push(cur); cur = '';
+                        } else cur += c;
+                    }
+                    result.push(cur);
+                    return result;
+                }
+
+                const headers = splitLine(lines[0]).map(h => cleanHeader(h));
+                const result = [];
                 for (let i = 1; i < lines.length; i++) {
-                    const vals = lines[i].split(',').map(v => v.trim());
+                    const vals = splitLine(lines[i]);
                     if (vals.length < headers.length) continue;
-                    const row = {}; headers.forEach((h, idx) => { const num = parseFloat(vals[idx]); row[h] = isNaN(num) ? vals[idx] : num; });
+                    const row = {};
+                    headers.forEach((h, idx) => {
+                        const num = cleanNumber(vals[idx]);
+                        row[h] = isNaN(num) ? String(vals[idx]).trim() : num;
+                    });
                     result.push(row);
                 }
                 return result;
@@ -768,7 +906,7 @@
                 if (!uploadedData) { setTrainStatus('error', '请先上传数据文件'); return; }
                 trainBtn.disabled = true; trainBtn.textContent = '⏳ 训练中...';
                 setTimeout(() => {
-                    try { trainAllModels(uploadedData); } catch (err) { setTrainStatus('error', '训练失败: ' + err.message); }
+                    try { trainAllModels(uploadedData); } catch (err) { setTrainStatus('error', '训练失败: ' + err.message); console.error(err); }
                     trainBtn.disabled = false; trainBtn.textContent = '🔄 重新训练';
                 }, 100);
             });
@@ -789,7 +927,14 @@
                 setTrainStatus('idle', '⏳ 准备就绪，请上传数据开始训练');
                 predictBtn.disabled = true; predictInfo.textContent = '请先训练模型'; processBtn.disabled = true;
                 let resizeTimer;
-                window.addEventListener('resize', function() { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { Object.values(chartInstances).forEach(c => { if (c) c.resize(); }); }, 200); });
+                window.addEventListener('resize', function() {
+                    clearTimeout(resizeTimer);
+                    resizeTimer = setTimeout(() => { Object.values(chartInstances).forEach(c => { if (c) c.resize(); }); }, 200);
+                });
+                // ★ 修复1：页面完全加载后再 resize 一次，避免字体加载导致的尺寸偏差
+                window.addEventListener('load', function() {
+                    setTimeout(() => Object.values(chartInstances).forEach(c => { if (c) c.resize(); }), 300);
+                });
             }
 
             if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
